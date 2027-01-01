@@ -2,51 +2,50 @@ package commands
 
 import (
 	"fmt"
-	"os"
+	"strings"
 
-	"github.com/pack-compose/pack-compose/pkg/compose"
 	"github.com/spf13/cobra"
 )
 
 var parseCmd = &cobra.Command{
 	Use:   "parse",
-	Short: "Parse Docker Compose file and list images",
-	Long:  `Parse the docker-compose file in the current directory and list all referenced images.`,
+	Short: "List the images and files that would be bundled",
+	Long:  `Parse the compose project of the current directory and list the images and files pack-compose would bundle.`,
 	RunE:  runParse,
 }
 
 func init() {
 	rootCmd.AddCommand(parseCmd)
-	parseCmd.Flags().StringP("file", "f", "", "Path to docker-compose file (optional)")
 }
 
-func runParse(cmd *cobra.Command, args []string) error {
-	workDir, err := os.Getwd()
+func runParse(cmd *cobra.Command, _ []string) error {
+	project, err := loadProject(cmd.Context())
 	if err != nil {
 		return err
 	}
-
-	composeFilePath, _ := cmd.Flags().GetString("file")
-
-	var loader *compose.Loader
-	if composeFilePath != "" {
-		loader = compose.NewLoaderWithFile(workDir, composeFilePath)
-	} else {
-		loader = compose.NewLoader(workDir)
-	}
-
-	project, err := loader.Load()
-	if err != nil {
-		return err
-	}
-
-	images := loader.GetImages(project)
 
 	fmt.Printf("Project: %s\n", project.Name)
-	fmt.Printf("Services: %d\n", len(project.Services))
-	fmt.Printf("\nImages:\n")
-	for i, img := range images {
-		fmt.Printf("  %d. %s\n", i+1, img)
+	if project.ProfileServiceCount > 0 {
+		fmt.Printf("Services: %d (+%d behind profiles)\n", project.ServiceCount, project.ProfileServiceCount)
+	} else {
+		fmt.Printf("Services: %d\n", project.ServiceCount)
+	}
+	if len(project.WithoutImage) > 0 {
+		fmt.Printf("Services without image (skipped): %s\n", strings.Join(project.WithoutImage, ", "))
+	}
+
+	fmt.Printf("Images: %d\n", len(project.Images))
+	for i, ref := range project.Images {
+		fmt.Printf("  %d. %s\n", i+1, ref)
+	}
+
+	fmt.Printf("Files: %d\n", len(project.Files))
+	for _, file := range project.Files {
+		suffix := ""
+		if file.External {
+			suffix = "  (outside the project directory)"
+		}
+		fmt.Printf("  %s -> %s%s\n", file.Name, file.Source, suffix)
 	}
 
 	return nil

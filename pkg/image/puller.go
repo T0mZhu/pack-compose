@@ -2,84 +2,80 @@ package image
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"time"
 
 	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/registry"
 	"github.com/docker/docker/client"
 )
 
+// Puller fetches images into the local Docker daemon.
 type Puller struct {
 	cli *client.Client
+	// Progress receives Docker's pull progress lines. Defaults to discarding them.
+	Progress io.Writer
+	// Credentials resolves registry logins; nil means anonymous pulls.
+	Credentials *Credentials
 }
 
-func NewPuller() (*Puller, error) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		return nil, err
-	}
-	return &Puller{cli: cli}, nil
+func NewPuller(cli *client.Client) *Puller {
+	return &Puller{cli: cli, Progress: io.Discard}
 }
 
-func (p *Puller) Close() error {
-	return p.cli.Close()
+// Pull fetches one image for one platform. An empty platform means the host
+// platform. When Pull returns nil the image is in the daemon's local store.
+func (p *Puller) Pull(ctx context.Context, ref, platform string) error {
+	options := types.ImagePullOptions{Platform: platform}
+	if p.Credentials != nil {
+		options.RegistryAuth = encodeAuth(p.Credentials.AuthConfig(ref))
+	}
+
+	stream, err := p.cli.ImagePull(ctx, ref, options)
+	if err != nil {
+		return fmt.Errorf("docker pull: %w", err)
+	}
+	defer stream.Close()
+	return p.wait(stream)
 }
 
-func (p *Puller) PullImage(ctx context.Context, imageRef string, platform string) error {
-	options := types.ImagePullOptions{}
-
-	if platform != "" {
-		options.Platform = platform
-	}
-
-	authConfig := registry.AuthConfig{}
-	encodedJSON, err := json.Marshal(authConfig)
-	if err != nil {
-		return err
-	}
-	options.RegistryAuth = base64.URLEncoding.EncodeToString(encodedJSON)
-
-	out, err := p.cli.ImagePull(ctx, imageRef, options)
-	if err != nil {
-		return fmt.Errorf("failed to pull image %s: %w", imageRef, err)
-	}
-	defer out.Close()
-
-	_, err = io.Copy(os.Stdout, out)
-	if err != nil {
-		return fmt.Errorf("failed to read pull output: %w", err)
-	}
-
-	return nil
-}
-
-func (p *Puller) PullImages(ctx context.Context, images []string, platforms []string) error {
-	if len(platforms) == 0 {
-		platforms = []string{""}
-	}
-
-	for _, imageRef := range images {
-		for _, platform := range platforms {
-			fmt.Printf("Pulling %s", imageRef)
-			if platform != "" {
-				fmt.Printf(" for %s", platform)
+// wait drains the pull progress stream and fails on the first error it reports.
+func (p *Puller) wait(stream io.Reader) error {
+	decoder := json.NewDecoder(stream)
+	var previous string
+	for {
+		var message pullMessage
+		if err := decoder.Decode(&message); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
 			}
-			fmt.Println("...")
-
-			ctxWithTimeout, cancel := context.WithTimeout(ctx, 5*time.Minute)
-			err := p.PullImage(ctxWithTimeout, imageRef, platform)
-			cancel()
-
-			if err != nil {
-				return err
-			}
+			return fmt.Errorf("read pull progress: %w", err)
+		}
+		if message.Error != "" {
+			return errors.New(message.Error)
+		}
+		if line := message.line(); line != "" && line != previous {
+			fmt.Fprintln(p.Progress, line)
+			previous = line
 		}
 	}
+}
 
-	return nil
+type pullMessage struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	Progress string `json:"progress"`
+	Error    string `json:"error"`
+}
+
+func (m pullMessage) line() string {
+	switch {
+	case m.ID == "":
+		return m.Status
+	case m.Progress == "":
+		return m.ID + ": " + m.Status
+	default:
+		return m.ID + ": " + m.Status + " " + m.Progress
+	}
 }
